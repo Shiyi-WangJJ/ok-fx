@@ -35,10 +35,9 @@ class DailyOrchestrator(BaseTask):
         self.name = "0. 一条龙"
         self.description = "登录→领油→日常→演习→竞技→远征→倒油→任务→商店→领油"
         self.sleep_check_interval = 0.2
-        self.default_config.update({"倒油线路": "活动", "竞技线路": "争锋", "单步执行": "全部", "贸易商店": False})
+        self.default_config.update({"倒油线路": "活动", "单步执行": "全部", "贸易商店": False})
         self.config_type = {
             "倒油线路": {"options": ["活动", "20-5", "20-1", "20-10"]},
-            "竞技线路": {"options": ["争锋", "普通"]},
             "单步执行": {"options": ["全部", "领油(1)", "出击-日常", "出击-演习", "出击-竞技", "远征", "倒油", "任务", "商店", "贸易商店", "领油(2)"]},
         }
 
@@ -519,18 +518,15 @@ class DailyOrchestrator(BaseTask):
 
     # 竞技对手卡片：固定三行，内容每次「换一批」都会变，只能按坐标点
     ARENA_ROWS = [(1400, 280), (1400, 456), (1400, 628)]
+    # 争锋：无畏舰队卡片底部的 ENTER 按钮中心
+    ZF_ENTER = (1760, 868)
     ARENA_MAX_ROUNDS = 10      # 只防死循环，正常靠「次数=0」结束
     ARENA_BATTLE_TIMEOUT = 360 # 一场战斗最多等 6 分钟（含加载/结算/奖励）
     ARENA_LIST_RETRY = 15      # 打完回列表后，最多再等 15×2=30 秒把次数读出来
 
     def do_arena(self):
-        """出击→竞技→[争锋/常规]→按可挑战次数选对手打→回主页
-
-        争锋竞技未开放时（游戏弹「争锋进入失败」系统提示）自动降级为常规线路，
-        并把「竞技线路」持久化成 普通，下次直接走常规。
-        """
-        mode = self.config.get("竞技线路", "争锋")
-        self.log_info(f"--- 出击-竞技 ({mode}) ---")
+        """出击→竞技→优先争锋（未开放则自动转常规）→按可挑战次数打完→回主页"""
+        self.log_info("--- 出击-竞技 ---")
         for name in ["出击", "竞技"]:
             if self.exit_is_set():
                 return
@@ -540,16 +536,16 @@ class DailyOrchestrator(BaseTask):
                 self._go_home()
                 return
 
-        if mode == "争锋" and self._enter_zhengfeng():
-            pass    # 成功进入争锋
-        elif not self._enter_normal_arena():
-            self.log_info("    常规竞技 未找到，退出竞技")
-            self._go_home()
-            return
-
-        if self.exit_is_set():
-            return
-        self._arena_loop()
+        if self._enter_zhengfeng():
+            self._zhengfeng_loop()
+        else:
+            if not self._enter_normal_arena():
+                self.log_info("    常规竞技 未找到，退出竞技")
+                self._go_home()
+                return
+            if self.exit_is_set():
+                return
+            self._arena_loop()
         self._go_home()
         self.log_info("--- 出击-竞技完成 ---")
 
@@ -571,9 +567,6 @@ class DailyOrchestrator(BaseTask):
                         self.log_info("    已关闭系统提示")
                         break
                     self.sleep(0.3)
-                if self.config.get("竞技线路") != "普通":
-                    self.config["竞技线路"] = "普通"
-                    self.log_info("    竞技线路已切换为：普通（常规）")
                 return False
             self.sleep(0.5)
         return True
@@ -670,7 +663,100 @@ class DailyOrchestrator(BaseTask):
             return False
 
         self.log_info("    战斗中...")
+        if not self._arena_wait_result(lambda boxes: self._parse_arena_times(boxes)[0] is not None):
+            return False
+        left, _cap = self._arena_times(attempts=1)
+        self.log_info(f"    回到竞技列表（剩余 {left} 次）")
+        return True
+
+    # ------------------------------------------------------------------
+    # 争锋：选海域 → 确认 → 匹配/战斗 → 点击继续 → 回到海域页
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _parse_zhengfeng_times(boxes):
+        """读「自选海域: x/y」（标签和数字是两个 OCR 框）"""
+        for b in boxes:
+            if "自选海域" not in (b.name or ""):
+                continue
+            cy = b.y + b.height / 2
+            for o in boxes:
+                if o is b:
+                    continue
+                m = re.fullmatch(r"\s*(\d+)\s*/\s*(\d+)\s*", o.name or "")
+                if m and o.x > b.x + b.width and abs((o.y + o.height / 2) - cy) < 60:
+                    return int(m.group(1)), int(m.group(2))
+        return None, None
+
+    def _zhengfeng_times(self, attempts=3):
+        left, cap = None, None
+        for _ in range(max(1, attempts)):
+            if self.exit_is_set():
+                return None, None
+            left, cap = self._parse_zhengfeng_times(self._ocr_all())
+            if left is not None:
+                return left, cap
+            self.sleep(1.5)
+        return left, cap
+
+    def _zhengfeng_loop(self):
+        """打争锋直到「自选海域」读到 0/x"""
+        played = 0
+        for _round in range(self.ARENA_MAX_ROUNDS):
+            if self.exit_is_set():
+                return
+            left, cap = self._zhengfeng_times()
+            if left is None:
+                for _ in range(self.ARENA_LIST_RETRY):
+                    self.sleep(2)
+                    left, cap = self._zhengfeng_times(attempts=1)
+                    if left is not None:
+                        break
+                if left is None:
+                    self.log_info("    读不到「自选海域」次数，跳过争锋")
+                    return
+            self.log_info(f"    自选海域 {left}/{cap}")
+            if left <= 0:
+                self.log_info("    争锋次数已用完")
+                break
+            if not self._zf_fight():
+                break
+            played += 1
+        self.log_info(f"    争锋共打 {played} 场")
+
+    def _zf_fight(self) -> bool:
+        """无畏舰队 ENTER → 确认弹窗点确定 → 等打完回到海域页"""
+        self.log_info("  >> 选海域：无畏舰队")
+        og.device_manager.shell(f"input tap {self.ZF_ENTER[0]} {self.ZF_ENTER[1]}")
+        self.sleep(1.5)
+        # 确认弹窗「是否确认挑战…」→ 确定
+        if not self._poll_and_tap("确定", 8):
+            self.log_info("    没看到确认弹窗（未找到 确定），尝试 OCR")
+            tapped = False
+            for _ in range(10):
+                if self.exit_is_set():
+                    return False
+                for b in self._ocr_all():
+                    if (b.name or "").strip() == "确定" and b.height >= 40:
+                        self.click_box(b)
+                        tapped = True
+                        break
+                if tapped:
+                    break
+                self.sleep(0.5)
+            if not tapped:
+                self.log_info("    未找到确认弹窗的确定按钮")
+                return False
+        self.sleep(2)
+        self.log_info("    匹配/战斗中...")
+        if not self._arena_wait_result(lambda boxes: self._parse_zhengfeng_times(boxes)[0] is not None):
+            return False
+        return True
+
+    def _arena_wait_result(self, done_check) -> bool:
+        """等一场战斗打完：跳过载入、识别大字 胜利/失败、点掉 点击继续，直到 done_check 成立"""
         result = None
+        left_page = False
         for _ in range(self.ARENA_BATTLE_TIMEOUT // 3):
             if self.exit_is_set():
                 return False
@@ -679,24 +765,26 @@ class DailyOrchestrator(BaseTask):
             names = [b.name or "" for b in boxes]
             # 载入过场那句「…是获得战斗胜利的关键。」含"胜利"二字，先排除
             if any("载入舰队中" in n for n in names):
+                left_page = True
                 continue
             # 真正的 胜利/失败 是大字，小字号的长句不算
             if result is None:
                 for b in boxes:
                     if b.height >= 80 and re.search(r"胜利|失败", b.name or ""):
                         result = b.name
+                        left_page = True
                         self.log_info(f"    战斗结果: {result}")
                         break
+            if not left_page and not done_check(boxes):
+                left_page = True   # 已经离开选择页/列表页 = 战斗开始了
             # 胜利页/奖励页都有「点击继续」，点掉
             cont = [b for b in boxes if "点击继续" in (b.name or "")]
             if cont:
+                left_page = True
                 self.click_box(cont[0])
                 self.sleep(2)
                 continue
-            # 能读到次数 = 已回到竞技列表
-            left, _cap = self._parse_arena_times(boxes)
-            if left is not None:
-                self.log_info(f"    回到竞技列表（剩余 {left} 次）")
+            if left_page and done_check(boxes):
                 return True
         self.log_info("    战斗超时未结束")
         return False
